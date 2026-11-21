@@ -21,3 +21,7 @@ data/
 
 # OS files
 .DS_Store
+
+# Editor and build artifacts
+.virtual_documents/
+dist/

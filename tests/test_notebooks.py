@@ -1,627 +1,239 @@
-import ast
+"""Notebooks 00..05: static checks (fast) and end-to-end execution (marker ``notebooks``).
+
+Fast suite:      uv run pytest -q
+Notebooks e2e:   uv run pytest -q -m notebooks     (starts a throwaway local MLflow server)
+"""
+
 import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
 from pathlib import Path
 
-import mlflow
 import nbformat
 import pytest
 from nbclient import NotebookClient
-from nbclient.exceptions import CellExecutionError
 
-from invoiceops_ml.data import generate_synthetic_dataset
+ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOKS = ROOT / "notebooks"
+NAMES = [
+    "00_setup",
+    "01_dataset",
+    "02_training_pipeline",
+    "03_quality_gates",
+    "04_mlflow",
+    "05_deploy",
+]
+SPEC_MARKER = "DEFAULT_PACKAGE_SPEC = "
 
 
-def test_dummy_notebook_trains_only_the_baseline_and_logs_its_run() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "02_dummy.ipynb"
+def read(name: str) -> dict:
+    return json.loads((NOTEBOOKS / f"{name}.ipynb").read_text())
 
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-    assert "from sklearn.dummy import DummyClassifier" in source
-    assert 'DummyClassifier(strategy="prior")' in source
-    assert "configure_mlflow(mlflow_config_from_env())" in source
-    assert "select_owner_experiment(ownership_context)" in source
-    assert "set_run_ownership_tags(" in source
-    assert 'with mlflow.start_run(run_name="dummy-baseline")' in source
-    assert "mlflow.log_params(model.get_params())" in source
-    assert 'classification_metrics("validation"' in source
-    for metric in ("accuracy", "precision", "recall", "f1"):
-        assert f'f"{{prefix}}_{metric}"' in source
 
-
-def test_dummy_notebook_materializes_its_run_in_the_owner_experiment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    dataset = generate_synthetic_dataset(seed=202605, rows=100, output_root=tmp_path / "data")
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("INVOICEOPS_DATASET_DIR", str(dataset))
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    notebook = nbformat.read(repository / "notebooks" / "02_dummy.ipynb", as_version=4)
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    experiment = client.get_experiment_by_name("student/12.345.678-5/invoice-risk")
-    assert experiment is not None
-    runs = client.search_runs([experiment.experiment_id])
-    assert len(runs) == 1
-    assert {name: runs[0].data.tags[name] for name in ownership_tags} == ownership_tags
-
-
-def test_logistic_regression_notebook_trains_and_logs_a_leakage_safe_pipeline() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "03_logistic_regression.ipynb"
-
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-
-    assert "from sklearn.linear_model import LogisticRegression" in source
-    assert "from sklearn.compose import ColumnTransformer" in source
-    assert "from sklearn.pipeline import Pipeline" in source
-    assert "StandardScaler()" in source
-    assert 'OneHotEncoder(handle_unknown="ignore")' in source
-    assert "LogisticRegression(max_iter=1_000, random_state=202605)" in source
-    assert "model.fit(train_features, train_target)" in source
-    assert "model.fit(validation_features" not in source
-    assert "model.fit(test_features" not in source
-    assert 'classification_metrics("validation"' in source
-    assert 'classification_metrics("test"' in source
-    assert "configure_mlflow(mlflow_config_from_env())" in source
-    assert "set_run_ownership_tags(" in source
-    assert 'with mlflow.start_run(run_name="logistic-regression")' in source
-    assert "mlflow.log_params(model.get_params())" in source
-    assert "mlflow.log_metrics(metrics)" in source
-    assert "mlflow.sklearn.save_model(model, model_dir)" in source
-    assert 'mlflow.log_artifacts(model_dir, artifact_path="model")' in source
-    assert all(not cell.get("outputs") for cell in payload["cells"] if cell["cell_type"] == "code")
-    assert "select_owner_experiment(ownership_context)" in source
-
-
-def test_logistic_regression_notebook_materializes_its_mlflow_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    dataset = generate_synthetic_dataset(seed=202605, rows=100, output_root=tmp_path / "data")
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("INVOICEOPS_DATASET_DIR", str(dataset))
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    notebook = nbformat.read(
-        repository / "notebooks" / "03_logistic_regression.ipynb", as_version=4
-    )
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    experiment = mlflow.MlflowClient(tracking_uri=tracking_uri).get_experiment_by_name(
-        "student/12.345.678-5/invoice-risk"
-    )
-    assert experiment is not None
-    runs = mlflow.MlflowClient(tracking_uri=tracking_uri).search_runs([experiment.experiment_id])
-    assert len(runs) == 1
-
-    run = runs[0]
-    assert set(run.data.metrics) >= {
-        "validation_accuracy",
-        "validation_precision",
-        "validation_recall",
-        "validation_f1",
-        "test_accuracy",
-        "test_precision",
-        "test_recall",
-        "test_f1",
-    }
-    assert {name: run.data.tags[name] for name in ownership_tags} == ownership_tags
-    artifacts = mlflow.MlflowClient(tracking_uri=tracking_uri).list_artifacts(run.info.run_id)
-    assert [artifact.path for artifact in artifacts] == ["model"]
-
-
-def test_random_forest_notebook_trains_and_logs_a_leakage_safe_pipeline() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "04_random_forest.ipynb"
-
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-
-    assert "from sklearn.ensemble import RandomForestClassifier" in source
-    assert "LogisticRegression" not in source
-    assert "DummyClassifier" not in source
-    assert "from sklearn.compose import ColumnTransformer" in source
-    assert "from sklearn.pipeline import Pipeline" in source
-    assert 'OneHotEncoder(handle_unknown="ignore")' in source
-    assert "RandomForestClassifier(n_estimators=200, random_state=202605, n_jobs=-1)" in source
-    assert "model.fit(train_features, train_target)" in source
-    assert "model.fit(validation_features" not in source
-    assert "model.fit(test_features" not in source
-    assert 'classification_metrics("validation"' in source
-    assert 'classification_metrics("test"' in source
-    assert "configure_mlflow(mlflow_config_from_env())" in source
-    assert "OwnershipContext" in source
-    assert "set_run_ownership_tags(" in source
-    assert 'with mlflow.start_run(run_name="random-forest")' in source
-    assert "mlflow.log_params(model.get_params())" in source
-    assert "mlflow.log_metrics(metrics)" in source
-    assert "mlflow.sklearn.save_model(model, model_dir)" in source
-    assert 'mlflow.log_artifacts(model_dir, artifact_path="model")' in source
-    assert "select_owner_experiment(ownership_context)" in source
-    assert all(not cell.get("outputs") for cell in payload["cells"] if cell["cell_type"] == "code")
-
-
-def test_random_forest_notebook_materializes_its_mlflow_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    dataset = generate_synthetic_dataset(seed=202605, rows=100, output_root=tmp_path / "data")
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("INVOICEOPS_DATASET_DIR", str(dataset))
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    notebook = nbformat.read(repository / "notebooks" / "04_random_forest.ipynb", as_version=4)
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    experiment = mlflow.MlflowClient(tracking_uri=tracking_uri).get_experiment_by_name(
-        "student/12.345.678-5/invoice-risk"
-    )
-    assert experiment is not None
-    runs = mlflow.MlflowClient(tracking_uri=tracking_uri).search_runs([experiment.experiment_id])
-    assert len(runs) == 1
-
-    run = runs[0]
-    assert set(run.data.metrics) >= {
-        "validation_accuracy",
-        "validation_precision",
-        "validation_recall",
-        "validation_f1",
-        "test_accuracy",
-        "test_precision",
-        "test_recall",
-        "test_f1",
-    }
-    assert {name: run.data.tags[name] for name in ownership_tags} == ownership_tags
-    artifacts = mlflow.MlflowClient(tracking_uri=tracking_uri).list_artifacts(run.info.run_id)
-    assert [artifact.path for artifact in artifacts] == ["model"]
-
-
-def test_hist_gradient_boosting_notebook_trains_and_logs_a_leakage_safe_pipeline() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "05_hist_gradient_boosting.ipynb"
-
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-
-    assert "from sklearn.ensemble import HistGradientBoostingClassifier" in source
-    assert "RandomForestClassifier" not in source
-    assert "LogisticRegression" not in source
-    assert "DummyClassifier" not in source
-    assert "from sklearn.compose import ColumnTransformer" in source
-    assert "from sklearn.pipeline import Pipeline" in source
-    assert 'OneHotEncoder(handle_unknown="ignore", sparse_output=False)' in source
-    assert "HistGradientBoostingClassifier(max_iter=200, random_state=202605)" in source
-    assert "model.fit(train_features, train_target)" in source
-    assert "model.fit(validation_features" not in source
-    assert "model.fit(test_features" not in source
-    assert 'classification_metrics("validation"' in source
-    assert 'classification_metrics("test"' in source
-    assert "configure_mlflow(mlflow_config_from_env())" in source
-    assert "OwnershipContext" in source
-    assert "set_run_ownership_tags(" in source
-    assert 'with mlflow.start_run(run_name="hist-gradient-boosting")' in source
-    assert "mlflow.log_params(model.get_params())" in source
-    assert "mlflow.log_metrics(metrics)" in source
-    save_model = next(
-        node
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "save_model"
-        and isinstance(node.func.value, ast.Attribute)
-        and node.func.value.attr == "sklearn"
-    )
-    keywords = {keyword.arg: ast.literal_eval(keyword.value) for keyword in save_model.keywords}
-    assert keywords["serialization_format"] == "skops"
-    assert keywords["skops_trusted_types"] == [
-        "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor"
-    ]
-    assert "select_owner_experiment(ownership_context)" in source
-    assert 'mlflow.log_artifacts(model_dir, artifact_path="model")' in source
-    assert all(not cell.get("outputs") for cell in payload["cells"] if cell["cell_type"] == "code")
-
-
-def test_hist_gradient_boosting_notebook_materializes_its_mlflow_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    dataset = generate_synthetic_dataset(seed=202605, rows=100, output_root=tmp_path / "data")
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("INVOICEOPS_DATASET_DIR", str(dataset))
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    notebook = nbformat.read(
-        repository / "notebooks" / "05_hist_gradient_boosting.ipynb", as_version=4
-    )
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    experiment = mlflow.MlflowClient(tracking_uri=tracking_uri).get_experiment_by_name(
-        "student/12.345.678-5/invoice-risk"
-    )
-    assert experiment is not None
-    runs = mlflow.MlflowClient(tracking_uri=tracking_uri).search_runs([experiment.experiment_id])
-    assert len(runs) == 1
-
-    run = runs[0]
-    assert set(run.data.metrics) >= {
-        "validation_accuracy",
-        "validation_precision",
-        "validation_recall",
-        "validation_f1",
-        "test_accuracy",
-        "test_precision",
-        "test_recall",
-        "test_f1",
-    }
-    assert {name: run.data.tags[name] for name in ownership_tags} == ownership_tags
-    artifacts = mlflow.MlflowClient(tracking_uri=tracking_uri).list_artifacts(run.info.run_id)
-    assert [artifact.path for artifact in artifacts] == ["model"]
-
-
-def test_model_comparison_notebook_recovers_runs_without_training() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "06_model_comparison.ipynb"
-
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-
-    assert "client.search_runs(" in source
-    assert "MODEL_RUN_NAMES" in source
-    assert "SUMMARY_METRICS" in source
-    assert "DECISION_METRICS" in source
-    assert "validation_recall" in source
-    assert "validation_precision" in source
-    assert "validation_f1" in source
-    for tag in ("organization_slug", "owner_type", "owner_id", "created_by_rut"):
-        assert tag in source
-    assert "model.fit(" not in source
-    assert "Classifier(" not in source
-    assert all(not cell.get("outputs") for cell in payload["cells"] if cell["cell_type"] == "code")
-
-
-def test_model_comparison_notebook_recovers_all_search_run_pages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
-    notebook = nbformat.read(repository / "notebooks" / "06_model_comparison.ipynb", as_version=4)
-    notebook["cells"].insert(
-        2,
-        nbformat.v4.new_code_cell(
-            """import mlflow
-from types import SimpleNamespace
-
-
-def run(run_id, run_name):
-    return SimpleNamespace(
-        info=SimpleNamespace(run_id=run_id),
-        data=SimpleNamespace(
-            tags={"mlflow.runName": run_name},
-            metrics={
-                "validation_accuracy": 0.75,
-                "validation_precision": 0.70,
-                "validation_recall": 0.80,
-                "validation_f1": 0.75,
-            },
-        ),
-    )
-
-
-class Page(list):
-    def __init__(self, runs, token):
-        super().__init__(runs)
-        self.token = token
-
-
-class FakeClient:
-    def __init__(self):
-        self.calls = []
-
-    def search_experiments(self):
-        return [SimpleNamespace(experiment_id="comparison")]
-
-    def search_runs(self, **kwargs):
-        self.calls.append(kwargs)
-        if kwargs["page_token"] is None:
-            return Page(
-                [run("first", "dummy-baseline"), run("second", "logistic-regression")],
-                "next-page",
-            )
-        assert kwargs["page_token"] == "next-page"
-        return Page(
-            [run("third", "random-forest"), run("fourth", "hist-gradient-boosting")], None
-        )
-
-
-client = FakeClient()
-mlflow.MlflowClient = lambda: client"""
-        ),
-    )
-    notebook["cells"].append(nbformat.v4.new_code_cell("client.calls"))
-
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    calls_output = notebook["cells"][-1]["outputs"][-1]["data"]["text/plain"]
-    assert "'experiment_ids': ['comparison']" in calls_output
-    assert "'run_view_type': 1" in calls_output
-    assert "'page_token': None" in calls_output
-    assert "'page_token': 'next-page'" in calls_output
-    assert "filter_string" not in calls_output
-    comparison_output = notebook["cells"][3]["outputs"][-1]["data"]["text/plain"]
-    for run_name in (
-        "dummy-baseline",
-        "logistic-regression",
-        "random-forest",
-        "hist-gradient-boosting",
-    ):
-        assert f"'run_name': '{run_name}'" in comparison_output
-
-
-def test_model_comparison_notebook_ranks_existing_validation_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    mlflow.set_tracking_uri(tracking_uri)
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    experiment_id = client.create_experiment("comparison")
-
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "group",
-        "owner_id": "3515a7c6-baa4-44aa-a433-e7c52d79a57d",
-        "created_by_rut": "12.345.678-5",
-    }
-    for run_name, recall, precision, f1 in (
-        ("dummy-baseline", 0.40, 0.75, 0.50),
-        ("logistic-regression", 0.80, 0.65, 0.70),
-        ("random-forest", 0.80, 0.72, 0.75),
-        ("hist-gradient-boosting", 0.78, 0.80, 0.79),
-    ):
-        with mlflow.start_run(experiment_id=experiment_id, run_name=run_name):
-            mlflow.set_tags(ownership_tags)
-            mlflow.log_metrics(
-                {
-                    "validation_precision": precision,
-                    "validation_recall": recall,
-                    "validation_f1": f1,
-                }
-            )
-
-    notebook = nbformat.read(repository / "notebooks" / "06_model_comparison.ipynb", as_version=4)
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    comparison_output = notebook["cells"][2]["outputs"][-1]["data"]["text/plain"]
-    for tag, value in ownership_tags.items():
-        assert f"'{tag}': '{value}'" in comparison_output
-    candidate_output = notebook["cells"][4]["outputs"][-1]["data"]["text/plain"]
-    assert "'run_name': 'random-forest'" in candidate_output
-
-
-def test_model_comparison_notebook_requires_all_model_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repository = Path(__file__).parents[1]
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    mlflow.set_tracking_uri(tracking_uri)
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    experiment_id = client.create_experiment("comparison")
-
-    for run_name in ("dummy-baseline", "logistic-regression", "random-forest"):
-        with mlflow.start_run(experiment_id=experiment_id, run_name=run_name):
-            mlflow.log_metrics(
-                {
-                    "validation_precision": 0.75,
-                    "validation_recall": 0.80,
-                    "validation_f1": 0.77,
-                }
-            )
-
-    notebook = nbformat.read(repository / "notebooks" / "06_model_comparison.ipynb", as_version=4)
-    with pytest.raises(
-        CellExecutionError, match="Missing required model runs: hist-gradient-boosting"
-    ):
-        NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-
-def test_registry_gate_and_promotion_notebook_registers_an_explicit_owner_model() -> None:
-    notebook = Path(__file__).parents[1] / "notebooks" / "07_registry_gate_and_promotion.ipynb"
-
-    payload = json.loads(notebook.read_text(encoding="utf-8"))
-    source = "\n".join(
-        line for cell in payload["cells"] if cell["cell_type"] == "code" for line in cell["source"]
-    )
-    markdown = "\n".join(
+def spec_line(name: str) -> str:
+    lines = [
         line
-        for cell in payload["cells"]
-        if cell["cell_type"] == "markdown"
-        for line in cell["source"]
+        for cell in read(name)["cells"]
+        if cell["cell_type"] == "code"
+        for line in "".join(cell["source"]).splitlines()
+        if line.startswith(SPEC_MARKER)
+    ]
+    assert len(lines) == 1, f"{name}: expected exactly one {SPEC_MARKER.strip()} line"
+    return lines[0]
+
+
+def code_of(name: str) -> str:
+    return "\n".join("".join(c["source"]) for c in read(name)["cells"] if c["cell_type"] == "code")
+
+
+def project_version() -> str:
+    return tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+
+
+def test_install_spec_is_pinned_and_identical_in_every_notebook():
+    reference = spec_line("00_setup")
+    # A git URL pinned to a tag or a full commit, or an exact wheel/PyPI version: never a branch.
+    assert "@v" in reference or "==" in reference, reference
+    assert all(spec_line(name) == reference for name in NAMES)
+
+
+def test_install_spec_tag_is_v_plus_the_pyproject_version():
+    match = re.search(r"\.git@(v[^\"']+)[\"']", spec_line("00_setup"))
+    assert match, "the default spec must pin a git tag"
+    assert match.group(1) == f"v{project_version()}"
+
+
+def test_notebooks_are_complete_and_clean():
+    for name in NAMES:
+        text = (NOTEBOOKS / f"{name}.ipynb").read_text()
+        # The install spec is the one place allowed to contain a URL.
+        text = "\n".join(line for line in text.splitlines() if SPEC_MARKER not in line)
+        nb = json.loads(text)
+        for cell in nb["cells"]:
+            if cell["cell_type"] == "code":
+                assert cell["outputs"] == [], f"{name}: outputs not stripped (run nbstripout)"
+                assert cell["execution_count"] is None, f"{name}: execution_count not stripped"
+        assert "TODO" not in text and "http://" not in text and "https://" not in text
+        assert "MLFLOW_TRACKING_TOKEN" not in text or name == "00_setup"
+
+
+def test_notebooks_hold_no_local_paths_or_stack_ports():
+    for name in NAMES:
+        text = (NOTEBOOKS / f"{name}.ipynb").read_text()
+        assert "/Users/" not in text and "/home/" not in text, name
+        assert "127.0.0.1:8101" not in text and "localhost:8101" not in text, name
+
+
+def test_nbstripout_is_enforced_by_pre_commit_and_ci():
+    hooks = (ROOT / ".pre-commit-config.yaml").read_text()
+    assert "nbstripout" in hooks
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "nbstripout --verify" in ci
+
+
+def test_setup_notebook_checks_the_contract_version_and_python_and_prints_the_restart_notice():
+    code = code_of("00_setup")
+    assert 'EXPECTED_SCHEMA = "invoice-features-v2"' in code
+    assert "FEATURE_SCHEMA_VERSION == EXPECTED_SCHEMA" in code
+    assert "Reiniciar sesión" in code and "INSTALLED_NOW" in code
+    assert "sys.version_info[:2] != (3, 12)" in code
+
+
+def test_deploy_notebook_has_an_editable_version_defaulting_to_the_best_val_auc():
+    code = code_of("05_deploy")
+    assert re.search(r"^VERSION = None", code, re.MULTILINE)
+    assert 'tags["val_auc"]' in code and "max(versions" in code
+
+
+def test_deploy_notebook_states_that_3_active_deployments_is_a_configurable_default():
+    text = "".join("".join(c["source"]) for c in read("05_deploy")["cells"])
+    assert "3 deployments activos por defecto" in text
+    assert "`MODEL_DEPLOYMENT_MAX_ACTIVE_PER_SCOPE`" in text
+    assert "máximo 3 deployments activos por grupo" not in text
+
+
+def test_mlflow_notebook_logs_a_neutral_dataset_source_not_an_absolute_path():
+    code = code_of("04_mlflow")
+    assert 'source="data/train.csv"' in code
+    assert (
+        "source=str(" not in code
+        and "DATA_DIR / " not in code.split("from_pandas(")[1].split(")")[0]
     )
 
-    assert 'required_environment("INVOICEOPS_SELECTED_RUN_ID")' in source
-    assert 'mlflow.register_model(f"runs:/{selected_run_id}/model", model_name)' in source
-    assert "owner_registered_model_name(ownership_context)" in source
-    assert "set_registered_model_ownership_tags(model_name, ownership_context, client)" in source
-    assert "run_quality_gate(selected_run_id).as_report()" in source
-    assert "set_registered_model_alias" not in source
-    assert "alias `challenger`" in markdown
-    assert "Gate no registra una Model Version, no asigna aliases" in markdown
-    assert "decisión explícita de un revisor autorizado" in markdown
-    assert all(not cell.get("outputs") for cell in payload["cells"] if cell["cell_type"] == "code")
+
+def test_deploy_notebook_says_the_server_allowlist_is_stricter_and_names_the_permission_in_ui_terms():
+    nb = read("05_deploy")
+    text = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "markdown")
+    assert "El servidor es más estricto" in text and "lista permitida explícita" in text
+    assert "models:deploy" not in json.dumps(nb)
+    assert "Desplegar modelos" in text and "`deployModels`" in text
 
 
-def test_registry_gate_and_promotion_notebook_registers_a_version_and_runs_the_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from sklearn.dummy import DummyClassifier
+def test_python_requirement_matches_what_colab_ships():
+    # Colab's default runtime is Python 3.12 (runtime 2026.01 = 3.12.12) and every pinned
+    # dependency of uv.lock has cp312 wheels, so the package stays on 3.12 (README, "Colab").
+    requires = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["requires-python"]
+    assert requires == ">=3.12,<3.13"
 
-    repository = Path(__file__).parents[1]
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
 
-    mlflow.set_tracking_uri(tracking_uri)
-    with mlflow.start_run() as run:
-        mlflow.set_tags(ownership_tags)
-        model = DummyClassifier(strategy="prior").fit([[0], [1]], [0, 1])
-        mlflow.sklearn.log_model(model, "model")
-        mlflow.log_metrics({"validation_recall": 0.80, "validation_precision": 0.75})
-    monkeypatch.setenv("INVOICEOPS_SELECTED_RUN_ID", run.info.run_id)
+# --------------------------------------------------------------------------------------------
+# End to end (opt-in: pytest -m notebooks)
+# --------------------------------------------------------------------------------------------
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
-    notebook = nbformat.read(
-        repository / "notebooks" / "07_registry_gate_and_promotion.ipynb", as_version=4
+
+@pytest.fixture(scope="module")
+def mlflow_server(tmp_path_factory):
+    """A throwaway MLflow server process (sqlite + served artifacts), like the CI one."""
+    base = tmp_path_factory.mktemp("mlflow-server")
+    port = free_port()
+    log = (base / "server.log").open("w")
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "mlflow", "server",
+            "--host", "127.0.0.1", "--port", str(port),
+            "--backend-store-uri", f"sqlite:///{base / 'mlflow.db'}",
+            "--artifacts-destination", str(base / "artifacts"),
+            "--serve-artifacts",
+        ],
+        stdout=log, stderr=subprocess.STDOUT,
+        env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+    )  # fmt: skip
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(90):
+            if proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"{url}/health", timeout=2):
+                    break
+            except OSError:
+                time.sleep(1)
+        else:
+            raise RuntimeError("MLflow server did not become healthy")
+        if proc.poll() is not None:
+            raise RuntimeError((base / "server.log").read_text()[-2000:])
+        yield url
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log.close()
+
+
+def execute_all(workdir: Path) -> None:
+    for name in NAMES:
+        nb = nbformat.read(NOTEBOOKS / f"{name}.ipynb", as_version=4)
+        NotebookClient(
+            nb,
+            kernel_name="python3",
+            timeout=600,
+            resources={"metadata": {"path": str(workdir)}},
+        ).execute()
+    assert (workdir / "invoiceops_work" / "gate_results.json").exists()
+
+
+@pytest.mark.notebooks
+def test_notebooks_run_end_to_end_against_a_local_mlflow_server(
+    tmp_path, monkeypatch, mlflow_server
+):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow_server)
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "ci-dummy-token")  # same code path as a real token
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")
+    monkeypatch.delenv("INVOICEOPS_ML_ALLOW_LOCAL_STORE", raising=False)
+    execute_all(tmp_path)
+    shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+@pytest.mark.notebooks
+def test_notebooks_run_end_to_end_against_a_local_sqlite_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+    monkeypatch.setenv("INVOICEOPS_ML_ALLOW_LOCAL_STORE", "1")
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")
+    execute_all(tmp_path)
+    shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+@pytest.mark.notebooks
+def test_setup_notebook_fails_without_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    nb = nbformat.read(NOTEBOOKS / "00_setup.ipynb", as_version=4)
+    client = NotebookClient(
+        nb, kernel_name="python3", timeout=120, resources={"metadata": {"path": str(tmp_path)}}
     )
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    gate_output = notebook["cells"][4]["outputs"][-1]["data"]["text/plain"]
-    assert run.info.run_id in gate_output
-    assert "'passed': True" in gate_output
-
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    model_name = "student-12.345.678-5-invoice-review"
-    registered_model = client.get_registered_model(model_name)
-    assert {name: registered_model.tags[name] for name in ownership_tags} == ownership_tags
-    versions = client.search_model_versions(f"name='{model_name}'")
-    assert len(versions) == 1
-    assert versions[0].run_id == run.info.run_id
-
-
-@pytest.mark.parametrize(
-    "run_ownership_tags",
-    [
-        {},
-        {
-            "organization_slug": "course-2027",
-            "owner_type": "user",
-            "owner_id": "b3c452fd-6a4b-490c-9dca-2ae9e9441e4d",
-            "created_by_rut": "12.345.678-5",
-        },
-    ],
-    ids=["missing", "mismatched"],
-)
-def test_registry_gate_and_promotion_notebook_rejects_runs_outside_active_ownership(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    run_ownership_tags: dict[str, str],
-) -> None:
-    from sklearn.dummy import DummyClassifier
-
-    repository = Path(__file__).parents[1]
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    mlflow.set_tracking_uri(tracking_uri)
-    with mlflow.start_run() as run:
-        mlflow.set_tags(run_ownership_tags)
-        model = DummyClassifier(strategy="prior").fit([[0], [1]], [0, 1])
-        mlflow.sklearn.log_model(model, "model")
-        mlflow.log_metrics({"validation_recall": 0.80, "validation_precision": 0.75})
-    monkeypatch.setenv("INVOICEOPS_SELECTED_RUN_ID", run.info.run_id)
-
-    notebook = nbformat.read(
-        repository / "notebooks" / "07_registry_gate_and_promotion.ipynb", as_version=4
-    )
-    with pytest.raises(CellExecutionError, match="ownership tags do not match"):
-        NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    model_name = "student-12.345.678-5-invoice-review"
-    assert client.search_registered_models(filter_string=f"name='{model_name}'") == []
-    assert client.search_model_versions(f"name='{model_name}'") == []
-
-
-def test_registry_gate_and_promotion_notebook_reuses_the_existing_run_model_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from sklearn.dummy import DummyClassifier
-
-    repository = Path(__file__).parents[1]
-    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
-    ownership_tags = {
-        "organization_slug": "course-2027",
-        "owner_type": "user",
-        "owner_id": "ef14197c-8f5b-4aef-8fa7-310e4da998b7",
-        "created_by_rut": "12.345.678-5",
-    }
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
-    for name, value in ownership_tags.items():
-        monkeypatch.setenv(f"INVOICEOPS_{name.upper()}", value)
-
-    mlflow.set_tracking_uri(tracking_uri)
-    with mlflow.start_run() as run:
-        mlflow.set_tags(ownership_tags)
-        model = DummyClassifier(strategy="prior").fit([[0], [1]], [0, 1])
-        mlflow.sklearn.log_model(model, "model")
-        mlflow.log_metrics({"validation_recall": 0.80, "validation_precision": 0.75})
-    monkeypatch.setenv("INVOICEOPS_SELECTED_RUN_ID", run.info.run_id)
-
-    notebook = nbformat.read(
-        repository / "notebooks" / "07_registry_gate_and_promotion.ipynb", as_version=4
-    )
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-    NotebookClient(notebook, timeout=120, kernel_name="python3").execute(cwd=tmp_path)
-
-    client = mlflow.MlflowClient(tracking_uri=tracking_uri)
-    model_name = "student-12.345.678-5-invoice-review"
-    versions = client.search_model_versions(f"name='{model_name}'")
-    assert len(versions) == 1
-    assert versions[0].run_id == run.info.run_id
+    with pytest.raises(Exception, match="MLFLOW_TRACKING_URI"):
+        client.execute()

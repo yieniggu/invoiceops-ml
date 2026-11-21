@@ -1,0 +1,105 @@
+name: Release check
+
+# Proves that what a student gets is what was released: the DEFAULT install spec of notebook 00
+# (a git tag of this repository) is installed in a clean virtualenv that does NOT contain the
+# repository, and notebooks 00 to 05 run in order against a throwaway MLflow server.
+#
+# Run it after pushing the tag vX.Y.Z (it also triggers on every tag push) or by hand from the
+# Actions tab once the tag exists.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  default-spec:
+    name: Notebooks 00 to 05 with the released spec
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+      MLFLOW_TRACKING_TOKEN: ci-dummy-token
+      MLFLOW_DISABLE_AGENT_HINT: '1'
+    steps:
+      - name: Check out only the notebooks and pyproject.toml
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            notebooks
+            pyproject.toml
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.5'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Check that the spec tag is v plus the pyproject version (and the pushed tag)
+        id: spec
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, tomllib
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          nb = json.load(open("notebooks/00_setup.ipynb"))
+          lines = [l for c in nb["cells"] if c["cell_type"] == "code"
+                   for l in "".join(c["source"]).splitlines() if l.startswith("DEFAULT_PACKAGE_SPEC = ")]
+          assert len(lines) == 1, lines
+          tag = re.search(r"\.git@(v[^\"']+)[\"']", lines[0]).group(1)
+          assert tag == f"v{version}", f"notebook spec tag {tag} != v{version} (pyproject)"
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == tag, f"pushed tag {os.environ['GITHUB_REF_NAME']} != {tag}"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\n")
+          PY
+      - name: Start an MLflow server in its own environment
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/server-venv"
+          uv pip install --python "$RUNNER_TEMP/server-venv/bin/python" mlflow==3.16.1
+          mkdir -p "$RUNNER_TEMP/mlflow"
+          nohup "$RUNNER_TEMP/server-venv/bin/mlflow" server \
+            --host 127.0.0.1 --port 5000 \
+            --backend-store-uri "sqlite:///$RUNNER_TEMP/mlflow/mlflow.db" \
+            --artifacts-destination "$RUNNER_TEMP/mlflow/artifacts" \
+            --serve-artifacts \
+            > "$RUNNER_TEMP/mlflow/server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5000/health > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/mlflow/server.log"
+          echo "MLflow server did not become healthy" >&2
+          exit 1
+      - name: Create a clean virtualenv with only the notebook runner
+        run: |
+          uv venv --python 3.12 --seed "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/python" -m pip install -q nbmake==1.5.5 pytest ipykernel
+      - name: Run notebooks 00 to 05 outside the repository (00 installs the default spec by itself)
+        env:
+          INVOICEOPS_WORKDIR: ${{ runner.temp }}/invoiceops_work
+        run: |
+          mkdir "$RUNNER_TEMP/nbwork"
+          cp notebooks/0[0-5]_*.ipynb "$RUNNER_TEMP/nbwork/"
+          cd "$RUNNER_TEMP/nbwork"
+          "$RUNNER_TEMP/clean/bin/python" -m pytest -p no:cacheprovider --nbmake \
+            --nbmake-timeout=900 --nbmake-kernel=python3 \
+            00_setup.ipynb 01_dataset.ipynb 02_training_pipeline.ipynb \
+            03_quality_gates.ipynb 04_mlflow.ipynb 05_deploy.ipynb
+      - name: Check what was installed
+        env:
+          EXPECTED_VERSION: ${{ steps.spec.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/clean/bin/python" - <<'PY'
+          import importlib.metadata, os, invoiceops_ml
+          installed = importlib.metadata.version("invoiceops-ml")
+          assert installed == os.environ["EXPECTED_VERSION"], installed
+          assert "site-packages" in invoiceops_ml.__file__, invoiceops_ml.__file__
+          print("installed", installed, "from", invoiceops_ml.__file__)
+          PY
+      - name: Show MLflow server log on failure
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/mlflow/server.log" || true

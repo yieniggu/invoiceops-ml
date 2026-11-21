@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    # Linux and macOS arm64: the golden hash of the synthetic generator must agree on both.
+    name: Lint, unit tests and build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.5'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Check lockfile
+        run: uv lock --check
+      - name: Install locked dependencies including dev tools
+        run: uv sync --locked --all-groups
+      - name: Lint and format check
+        run: |
+          uv run --locked --no-sync ruff check .
+          uv run --locked --no-sync ruff format --check .
+      - name: Check that the notebooks carry no outputs or execution counts
+        run: uv run --locked --no-sync nbstripout --verify notebooks/*.ipynb
+      - name: Run the fast test suite (tests marked "notebooks" are opt-in; the notebooks job runs them)
+        run: uv run --locked --no-sync pytest -q
+      - name: Build wheel and check that it installs in a clean environment
+        run: |
+          uv build
+          uv venv --python 3.12 "$RUNNER_TEMP/wheel-check"
+          uv pip install --python "$RUNNER_TEMP/wheel-check/bin/python" dist/*.whl
+          "$RUNNER_TEMP/wheel-check/bin/python" -c "import invoiceops_ml.contract, invoiceops_ml.synthetic, invoiceops_ml.connect"
+
+  notebooks:
+    name: Notebooks 00 to 05 against a real MLflow server
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The notebooks are configured ONLY through these two variables (plus the work dir).
+      # The server started below has no authentication, so the token is a dummy value; it
+      # still exercises the same code path as a real token (Bearer header).
+      MLFLOW_TRACKING_URI: http://127.0.0.1:5000
+      MLFLOW_TRACKING_TOKEN: ci-dummy-token
+      MLFLOW_DISABLE_AGENT_HINT: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.5'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install locked dependencies including dev tools
+        run: uv sync --locked --all-groups
+      - name: Start an MLflow server in the background
+        run: |
+          mkdir -p "$RUNNER_TEMP/mlflow"
+          nohup uv run --locked --no-sync mlflow server \
+            --host 127.0.0.1 --port 5000 \
+            --backend-store-uri "sqlite:///$RUNNER_TEMP/mlflow/mlflow.db" \
+            --artifacts-destination "$RUNNER_TEMP/mlflow/artifacts" \
+            --serve-artifacts \
+            > "$RUNNER_TEMP/mlflow/server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5000/health > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/mlflow/server.log"
+          echo "MLflow server did not become healthy" >&2
+          exit 1
+      - name: Execute notebooks 00 to 05 in order
+        env:
+          INVOICEOPS_WORKDIR: ${{ runner.temp }}/invoiceops_work
+        run: |
+          uv run --locked --no-sync --with nbmake==1.5.5 pytest -p no:cacheprovider --nbmake \
+            --nbmake-timeout=900 --nbmake-kernel=python3 \
+            notebooks/00_setup.ipynb notebooks/01_dataset.ipynb \
+            notebooks/02_training_pipeline.ipynb notebooks/03_quality_gates.ipynb \
+            notebooks/04_mlflow.ipynb notebooks/05_deploy.ipynb
+      - name: Show MLflow server log on failure
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/mlflow/server.log" || true
