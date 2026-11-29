@@ -7,7 +7,7 @@ Paquete mínimo y notebooks del curso. Los estudiantes entrenan modelos en noteb
 - `src/invoiceops_ml/` (lo que debe ser idéntico en notebooks, servidor y Model API):
   - `contract`: contrato `invoice-features-v2` (8 features punto en el tiempo), target `rejected` (`businessStatus == REJECTED`) y la función única `compute_features(factura, historial_previo)`.
   - `synthetic`: generador determinista (`GENERATOR_VERSION`; misma seed, mismo CSV byte a byte) y splits train/validation/test sin fuga temporal.
-  - `connect`: lee las variables de entorno de la tabla de abajo (o los *Secrets* de Colab), falla temprano con un mensaje claro, nunca imprime el token y consulta el workspace que el servidor asignó al token.
+  - `connect`: lee las variables de entorno de la tabla de abajo (o los *Secrets* de Colab, o las credenciales guardadas por el notebook `00`), falla temprano con un mensaje claro, nunca imprime el token y consulta el workspace que el servidor asignó al token.
 - `notebooks/`: `00_setup`, `01_dataset`, `02_training_pipeline`, `03_quality_gates`, `04_mlflow`, `05_deploy`. Una sola versión, completos, sin URL ni token fijos y **sin salidas guardadas**.
 
 ## Variables de entorno que se leen
@@ -25,9 +25,15 @@ En Colab, `connect` busca `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` en los
 
 En Colab cada notebook subido tiene su propio disco, así que los notebooks 01 a 04 montan Google Drive (Colab pide permiso la primera vez) y guardan la carpeta de trabajo en `MyDrive/invoiceops_work`. Si `INVOICEOPS_WORKDIR` está definida, esa ruta tiene prioridad y no se monta Drive.
 
+### Credenciales guardadas (uso local)
+
+`connect` resuelve la URL y el token en este orden: variables de entorno, *Secrets* de Colab y, al final, el archivo `~/.invoiceops/mlflow.json` (en la carpeta del usuario; JSON con `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN`). El archivo se usa solo si ninguna de las dos variables está definida, para no enviar un token guardado a una URL de otro origen; sus valores se exportan a `os.environ` (así los lee el cliente MLflow) y nunca se imprimen.
+
+El notebook `00` lo crea: cuando no hay variables ni *Secrets* y la sesión es interactiva, pide la URL (sugerida `https://mlflow-invoiceops.aglai.dev`) con `input()` y el token con `getpass`, los verifica con `check_connection` y solo entonces los guarda (permisos `0600` en el archivo y `0700` en la carpeta donde el sistema los admite). Los notebooks `01` a `05` lo encuentran solos. Si el servidor rechaza el token guardado, volver a ejecutar `00` lo pide de nuevo y lo reemplaza; `connect.forget_credentials()` borra el archivo. Nunca se pregunta si hay variables definidas ni sin entrada interactiva (CI, `nbclient`): ahí se lanza el error de siempre.
+
 ## Para estudiantes
 
-1. Genere un token en InvoiceOps (permiso `mlflow:write`) y defina `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` en su entorno (en Colab, como *Secrets*).
+1. Genere un token en InvoiceOps (permiso `mlflow:write`). En Colab defina `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` como *Secrets*; en local no hace falta: el notebook `00` pide la URL y el token una vez y los guarda (ver arriba). Las variables de entorno siguen funcionando y tienen prioridad.
 2. Abra `00_setup.ipynb` y ejecute los notebooks en orden. El primero instala el paquete fijado si no está disponible. Si lo instala dentro de un kernel ya en marcha (Colab), imprime un aviso: reinicie el entorno de ejecución y vuelva a ejecutar `00` desde la primera celda.
 3. Trabaje sobre una **copia** de los notebooks, nunca dentro de este repositorio: así Git no guarda sus salidas ni sus rutas (`mkdir -p ~/invoiceops-curso && cp -R notebooks ~/invoiceops-curso/notebooks`).
 

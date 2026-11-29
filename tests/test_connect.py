@@ -234,3 +234,208 @@ def test_assigned_workspace_never_follows_a_redirect_nor_forwards_the_token(targ
     finally:
         target.shutdown()
         source.shutdown()
+
+
+# -- saved credentials (local use, notebook 00) ---------------------------------------------------
+import os
+import stat
+
+URI = "https://mlflow.example.org"
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_TOKEN", "INVOICEOPS_ML_ALLOW_LOCAL_STORE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setitem(sys.modules, "google.colab", None)  # not in Colab
+
+
+def test_saved_file_is_used_when_nothing_else_is_set(clean_env):
+    connect.save_credentials(URI, "saved-token")
+    settings = load_settings()
+    assert settings.tracking_uri == URI and settings.token == "saved-token"
+    assert os.environ["MLFLOW_TRACKING_TOKEN"] == "saved-token"  # exported for the MLflow client
+
+
+def test_resolution_order_env_then_colab_then_file(fake_colab, monkeypatch):
+    connect.save_credentials("https://file.example.org", "file-token")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    fake_colab["MLFLOW_TRACKING_URI"] = "https://colab.example.org"
+    fake_colab["MLFLOW_TRACKING_TOKEN"] = "colab-token"
+    assert load_settings().token == "colab-token"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://env.example.org")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "env-token")
+    s = load_settings()
+    assert (s.tracking_uri, s.token) == ("https://env.example.org", "env-token")
+
+
+def test_saved_token_is_never_paired_with_a_uri_from_another_source(clean_env, monkeypatch):
+    connect.save_credentials("https://file.example.org", "file-token")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://env.example.org")
+    with pytest.raises(ConnectionConfigError, match="MLFLOW_TRACKING_TOKEN"):
+        load_settings()
+
+
+def test_explicit_mapping_ignores_the_saved_file(clean_env):
+    connect.save_credentials(URI, "saved-token")
+    with pytest.raises(ConnectionConfigError, match="MLFLOW_TRACKING_URI"):
+        load_settings({})
+
+
+def test_malformed_saved_file_is_ignored(clean_env):
+    path = connect.saved_credentials_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+    with pytest.raises(ConnectionConfigError, match="MLFLOW_TRACKING_URI"):
+        load_settings()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_saved_file_is_private():
+    path = connect.save_credentials(URI, "saved-token")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    path.chmod(0o644)
+    connect.save_credentials(URI, "other")  # an existing loose file is tightened
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_forget_deletes_the_file_and_the_exported_copy(clean_env):
+    connect.save_credentials(URI, "saved-token")
+    load_settings()
+    assert connect.forget_credentials() is True
+    assert not connect.saved_credentials_path().exists()
+    assert "MLFLOW_TRACKING_TOKEN" not in os.environ
+    assert connect.forget_credentials() is False
+
+
+def _answers(*values):
+    it = iter(values)
+    return lambda prompt: next(it)
+
+
+def test_prompt_validates_saves_and_never_prints_the_token(clean_env, monkeypatch, capsys):
+    monkeypatch.setattr(connect, "check_connection", lambda settings=None: 0)
+    settings = connect.ensure_credentials(
+        ask=_answers(""), ask_secret=_answers("typed-secret"), interactive=True
+    )
+    assert settings.tracking_uri == connect.DEFAULT_URI and settings.token == "typed-secret"
+    saved = json.loads(connect.saved_credentials_path().read_text())
+    assert saved == {
+        "MLFLOW_TRACKING_URI": connect.DEFAULT_URI,
+        "MLFLOW_TRACKING_TOKEN": "typed-secret",
+    }
+    out = capsys.readouterr()
+    assert "typed-secret" not in out.out + out.err
+    assert "typed-secret" not in repr(settings) and "typed-secret" not in str(settings)
+
+
+def test_next_session_finds_the_saved_credentials_without_asking(clean_env, monkeypatch):
+    monkeypatch.setattr(connect, "check_connection", lambda settings=None: 0)
+    connect.ensure_credentials(ask=_answers(URI), ask_secret=_answers("tok"), interactive=True)
+    monkeypatch.delenv("MLFLOW_TRACKING_URI")
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN")
+
+    def boom(prompt):
+        raise AssertionError("must not prompt")
+
+    s = connect.ensure_credentials(ask=boom, ask_secret=boom, interactive=True)
+    assert s.token == "tok"
+
+
+def test_rejected_token_is_not_saved_and_is_asked_again(clean_env, monkeypatch, capsys):
+    def check(settings=None):
+        if settings.token != "good":
+            raise ConnectionConfigError("No se pudo conectar (HTTPError)")
+        return 0
+
+    monkeypatch.setattr(connect, "check_connection", check)
+    s = connect.ensure_credentials(
+        ask=_answers(URI, URI), ask_secret=_answers("bad-secret", "good"), interactive=True
+    )
+    assert s.token == "good"
+    assert (
+        json.loads(connect.saved_credentials_path().read_text())["MLFLOW_TRACKING_TOKEN"] == "good"
+    )
+    assert "bad-secret" not in capsys.readouterr().out
+
+
+def test_all_attempts_rejected_raises_and_saves_nothing(clean_env, monkeypatch):
+    def reject(settings=None):
+        raise ConnectionConfigError("rechazado")
+
+    monkeypatch.setattr(connect, "check_connection", reject)
+    with pytest.raises(ConnectionConfigError, match="rechazado"):
+        connect.ensure_credentials(
+            ask=_answers(URI, URI), ask_secret=_answers("a", "b"), interactive=True, attempts=2
+        )
+    assert not connect.saved_credentials_path().exists()
+    assert "MLFLOW_TRACKING_TOKEN" not in os.environ
+
+
+def test_expired_saved_token_is_replaced_by_prompting_again(clean_env, monkeypatch):
+    connect.save_credentials(URI, "expired")
+
+    def check(settings=None):
+        if settings.token == "expired":
+            raise ConnectionConfigError("expirado")
+        return 0
+
+    monkeypatch.setattr(connect, "check_connection", check)
+    s = connect.ensure_credentials(
+        ask=_answers(URI), ask_secret=_answers("fresh"), interactive=True
+    )
+    assert s.token == "fresh"
+    assert (
+        json.loads(connect.saved_credentials_path().read_text())["MLFLOW_TRACKING_TOKEN"] == "fresh"
+    )
+
+
+def test_expired_saved_token_without_interactive_input_raises(clean_env, monkeypatch):
+    connect.save_credentials(URI, "expired")
+
+    def reject(settings=None):
+        raise ConnectionConfigError("expirado")
+
+    monkeypatch.setattr(connect, "check_connection", reject)
+    with pytest.raises(ConnectionConfigError, match="expirado"):
+        connect.ensure_credentials(interactive=False)
+    assert connect.saved_credentials_path().exists()  # not deleted behind the user's back
+
+
+def test_never_prompts_when_the_environment_is_set(clean_env, monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", URI)
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "env-token")
+    monkeypatch.setattr(connect, "check_connection", lambda settings=None: 1 / 0)  # not called
+
+    def boom(prompt):
+        raise AssertionError("must not prompt")
+
+    s = connect.ensure_credentials(ask=boom, ask_secret=boom, interactive=True)
+    assert s.token == "env-token"
+    assert not connect.saved_credentials_path().exists()
+
+
+def test_no_interactive_input_raises_the_usual_error(clean_env):
+    with pytest.raises(ConnectionConfigError, match="MLFLOW_TRACKING_URI"):
+        connect.ensure_credentials(interactive=False)
+
+
+def test_unavailable_stdin_raises_the_usual_error(clean_env):
+    def no_stdin(prompt):
+        raise RuntimeError("raw_input was called, but this frontend does not support input")
+
+    with pytest.raises(ConnectionConfigError, match="MLFLOW_TRACKING_URI"):
+        connect.ensure_credentials(ask=no_stdin, ask_secret=no_stdin, interactive=True)
+
+
+def test_prompt_rejects_plain_http_to_a_remote_host_before_contacting_it(clean_env, monkeypatch):
+    monkeypatch.setattr(connect, "check_connection", lambda settings=None: 1 / 0)
+    with pytest.raises(ConnectionConfigError, match="http://"):
+        connect.ensure_credentials(
+            ask=_answers("http://mlflow.example.org"),
+            ask_secret=_answers("tok"),
+            interactive=True,
+            attempts=1,
+        )

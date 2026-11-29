@@ -18,6 +18,15 @@ missing ``MLFLOW_TRACKING_URI`` / ``MLFLOW_TRACKING_TOKEN`` is looked up in Cola
 ``google.colab`` is importable; the values found are exported to ``os.environ`` so the MLflow
 client sends the token. Outside Colab nothing changes.
 
+Local use (no Colab): when neither the environment nor Colab Secrets provide the variables,
+``load_settings`` reads the credentials file saved by notebook 00 (``saved_credentials_path()``,
+``~/.invoiceops/mlflow.json``, written with mode 0600 where the OS supports it) and exports the
+values to ``os.environ`` like the Colab path. The file is used only when *neither* variable is set,
+so a saved token is never sent to a URL taken from somewhere else. ``ensure_credentials`` (used by
+notebook 00) asks once for the URL and the token when nothing is configured and the session is
+interactive, validates them against the server and saves them; it never prompts when a variable is
+set or when no interactive input is available. ``forget_credentials`` deletes the file.
+
 The notebooks additionally read ``INVOICEOPS_ML_SPEC`` (install source override) and
 ``INVOICEOPS_WORKDIR`` (work folder, default ``invoiceops_work``); ``MLFLOW_DISABLE_AGENT_HINT``
 is an MLflow client switch, not read by this package.
@@ -25,11 +34,14 @@ is an MLflow client switch, not read by this package.
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
+import sys
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 URI_VAR = "MLFLOW_TRACKING_URI"
@@ -37,6 +49,7 @@ TOKEN_VAR = "MLFLOW_TRACKING_TOKEN"
 LOCAL_STORE_FLAG = "INVOICEOPS_ML_ALLOW_LOCAL_STORE"
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _COLAB_VARS = (URI_VAR, TOKEN_VAR)
+DEFAULT_URI = "https://mlflow-invoiceops.aglai.dev"
 
 
 class ConnectionConfigError(RuntimeError):
@@ -75,16 +88,147 @@ def _export_colab_secrets() -> None:
                 os.environ[name] = value.strip()
 
 
+def saved_credentials_path() -> Path:
+    """Location of the credentials file saved by notebook 00 (in the user's home)."""
+    return Path.home() / ".invoiceops" / "mlflow.json"
+
+
+def _read_saved_credentials() -> tuple[str, str] | None:
+    """Return ``(uri, token)`` from the credentials file, or None if missing or malformed."""
+    try:
+        data = json.loads(saved_credentials_path().read_text(encoding="utf-8"))
+        uri, token = data[URI_VAR], data[TOKEN_VAR]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if isinstance(uri, str) and isinstance(token, str) and uri.strip() and token.strip():
+        return uri.strip(), token.strip()
+    return None
+
+
+def _export_saved_credentials() -> bool:
+    """Export the saved credentials when neither variable is set; True if they were used."""
+    if any((os.environ.get(name) or "").strip() for name in _COLAB_VARS):
+        return False
+    saved = _read_saved_credentials()
+    if saved is None:
+        return False
+    os.environ[URI_VAR], os.environ[TOKEN_VAR] = saved
+    return True
+
+
+def save_credentials(uri: str, token: str) -> Path:
+    """Save the credentials for the next notebooks (file mode 0600 where the OS supports it)."""
+    path = saved_credentials_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = json.dumps({URI_VAR: uri.strip(), TOKEN_VAR: token.strip()}).encode("utf-8")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(payload)
+    try:
+        os.chmod(path, 0o600)  # also tightens a file that already existed
+    except OSError:
+        pass
+    return path
+
+
+def forget_credentials() -> bool:
+    """Delete the saved credentials (and the copies exported to this process); True if deleted."""
+    saved = _read_saved_credentials()
+    if saved is not None:
+        for name, value in zip((URI_VAR, TOKEN_VAR), saved, strict=True):
+            if os.environ.get(name) == value:
+                del os.environ[name]
+    try:
+        saved_credentials_path().unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _can_prompt() -> bool:
+    """True when the session can ask the user something (Jupyter kernel with stdin, or a tty)."""
+    try:
+        from IPython import get_ipython
+
+        shell = get_ipython()
+    except ImportError:
+        shell = None
+    if shell is not None:
+        return bool(getattr(getattr(shell, "kernel", None), "_allow_stdin", False))
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def ensure_credentials(
+    *,
+    ask: Callable[[str], str] = input,
+    ask_secret: Callable[[str], str] = getpass.getpass,
+    interactive: bool | None = None,
+    attempts: int = 3,
+) -> Settings:
+    """Return validated settings, asking for the URL and token once if nothing is configured.
+
+    * Variables in the environment or Colab Secrets win and are never prompted over (an invalid
+      value is reported by ``check_connection``, not replaced).
+    * Otherwise the saved credentials file is used and verified against the server.
+    * If there is none, or the server rejects the saved ones, and the session is interactive, ask
+      for the URL (default ``DEFAULT_URI``) and the token (not echoed), verify them and save them.
+    * Without interactive input the usual ``ConnectionConfigError`` is raised.
+    """
+    _export_colab_secrets()
+    from_file = _export_saved_credentials()
+    failure: ConnectionConfigError | None = None
+    try:
+        settings = load_settings()
+    except ConnectionConfigError as error:
+        failure = error
+    else:
+        if not from_file:
+            return settings
+        try:
+            check_connection(settings)
+            return settings
+        except ConnectionConfigError as error:
+            failure = error
+            for name in _COLAB_VARS:
+                os.environ.pop(name, None)
+    if not (_can_prompt() if interactive is None else interactive):
+        raise failure
+    if from_file:
+        print("El servidor rechazó las credenciales guardadas: ingréselas de nuevo.")
+    for attempt in range(attempts):
+        try:
+            uri = ask(f"URL del servidor MLflow [{DEFAULT_URI}]: ").strip() or DEFAULT_URI
+            token = ask_secret("Token personal de InvoiceOps (no se muestra al escribirlo): ")
+        except (EOFError, RuntimeError):  # no stdin (e.g. StdinNotImplementedError)
+            raise failure from None
+        try:
+            os.environ[URI_VAR], os.environ[TOKEN_VAR] = uri, token.strip()
+            settings = load_settings()
+            check_connection(settings)
+        except ConnectionConfigError as error:
+            for name in _COLAB_VARS:
+                os.environ.pop(name, None)
+            print(f"{error} (intento {attempt + 1} de {attempts})")
+            failure = error
+            continue
+        save_credentials(settings.tracking_uri, settings.token or "")
+        print("Credenciales verificadas y guardadas para los siguientes notebooks.")
+        return settings
+    raise failure
+
+
 def load_settings(
     environ: Mapping[str, str] | None = None, *, require_token: bool = True
 ) -> Settings:
     """Validate the environment and return the settings, or fail with a clear message.
 
     With ``environ=None`` (the real environment) missing variables are first looked up in
-    Colab Secrets when running in Colab; an explicit mapping is used as given.
+    Colab Secrets when running in Colab, then in the saved credentials file; an explicit mapping
+    is used as given.
     """
     if environ is None:
         _export_colab_secrets()
+        _export_saved_credentials()
     env = os.environ if environ is None else environ
     uri = (env.get(URI_VAR) or "").strip()
     token = (env.get(TOKEN_VAR) or "").strip() or None
