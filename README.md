@@ -18,10 +18,12 @@ Paquete mínimo y notebooks del curso. Los estudiantes entrenan modelos en noteb
 | `MLFLOW_TRACKING_TOKEN` | `connect` y el cliente MLflow | Token personal de InvoiceOps (`mlflow:write`). Obligatoria; nunca se imprime. |
 | `INVOICEOPS_ML_ALLOW_LOCAL_STORE` | `connect` | Solo pruebas: `1` permite un almacén local (`sqlite:///…`) y exime del token. |
 | `INVOICEOPS_ML_SPEC` | notebooks (celda de instalación) | Reemplaza la fuente de instalación de `invoiceops-ml` (wheel, otro ref, checkout local). |
-| `INVOICEOPS_WORKDIR` | notebooks | Carpeta de trabajo (por defecto `invoiceops_work`). |
+| `INVOICEOPS_WORKDIR` | notebooks | Carpeta de trabajo (por defecto `invoiceops_work`; en Colab, `invoiceops_work` en Google Drive). |
 | `MLFLOW_DISABLE_AGENT_HINT` | cliente MLflow | Opcional: silencia un aviso del cliente; este paquete no la lee. |
 
 En Colab, `connect` busca `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` en los *Secrets* (`google.colab.userdata`) cuando faltan en el entorno; hay que crearlos con esos nombres y activar el acceso del notebook.
+
+En Colab cada notebook subido tiene su propio disco, así que los notebooks 01 a 04 montan Google Drive (Colab pide permiso la primera vez) y guardan la carpeta de trabajo en `MyDrive/invoiceops_work`. Si `INVOICEOPS_WORKDIR` está definida, esa ruta tiene prioridad y no se monta Drive.
 
 ## Para estudiantes
 

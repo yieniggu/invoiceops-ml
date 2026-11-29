@@ -70,6 +70,17 @@ def test_install_spec_tag_is_v_plus_the_pyproject_version():
     assert match.group(1) == f"v{project_version()}"
 
 
+def test_workdir_notebooks_share_the_same_colab_drive_branch():
+    marker = 'elif "google.colab" in sys.modules:'
+    branches = {
+        code_of(name).split(marker)[1].split("else:")[0]
+        for name in NAMES[1:5]
+        if marker in code_of(name)
+    }
+    assert len(branches) == 1 and "drive.mount" in branches.pop()
+    assert all(marker in code_of(name) for name in NAMES[1:5])
+
+
 def test_notebooks_are_complete_and_clean():
     for name in NAMES:
         text = (NOTEBOOKS / f"{name}.ipynb").read_text()
