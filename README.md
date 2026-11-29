@@ -58,14 +58,14 @@ uv run pytest -q -m notebooks
 `uv run pytest -q -m ""` ejecuta todo. La CI corre la suite rápida en Linux y macOS arm64 (el hash dorado del generador debe coincidir en ambos) y, en un job aparte, los notebooks `00…05` con `nbmake` contra un servidor MLflow real.
 
 - **Notebooks sin salidas.** `nbstripout` borra salidas y contadores de ejecución. Instálelo como hook con `pre-commit install` (`.pre-commit-config.yaml`); la CI falla si algún notebook trae salidas (`nbstripout --verify`) y `tests/test_notebooks.py` lo comprueba. Para limpiar a mano: `uv run nbstripout notebooks/*.ipynb`.
-- **Instalación.** Cada notebook instala el paquete (si no está importable) desde `DEFAULT_PACKAGE_SPEC`, una línea marcada en la primera celda de código, fijada a un tag de git del repositorio público (`invoiceops-ml @ git+https://github.com/yieniggu/invoiceops-ml.git@vX.Y.Z`). `tests/test_notebooks.py` exige que las seis líneas sean idénticas y que el tag sea `v` + la versión de `pyproject.toml`. Requiere `git` en el entorno del estudiante (Colab y Jupyter con git lo tienen).
+- **Instalación.** Cada notebook instala el paquete (si no está importable) desde `DEFAULT_PACKAGE_SPEC`, una línea marcada en la primera celda de código, fijada al archivo `.zip` del tag del repositorio público (`invoiceops-ml @ https://github.com/yieniggu/invoiceops-ml/archive/refs/tags/vX.Y.Z.zip`). `tests/test_notebooks.py` exige que las seis líneas sean idénticas y que el tag sea `v` + la versión de `pyproject.toml`. No requiere `git` en el entorno del estudiante.
 - Para pruebas sin servidor, `INVOICEOPS_ML_ALLOW_LOCAL_STORE=1` permite un `MLFLOW_TRACKING_URI` local (`sqlite:///...`). Sin esa variable, solo se aceptan URLs `http(s)://`.
 - Versiones fijadas: `mlflow==3.16.1` (igual que el servidor), `scikit-learn==1.9.1`, `skops==0.14.0`, `pandas==3.0.5`, `numpy==2.5.3`.
 - La seed del dataset oficial de validación del servidor no se distribuye: el generador solo recibe una seed como parámetro.
 
 ### Publicar una versión nueva (release)
 
-1. Suba la versión en `pyproject.toml` (`X.Y.Z`) y, en los seis notebooks, cambie `@v…` en la línea `DEFAULT_PACKAGE_SPEC` a `@vX.Y.Z`. Ejecute `uv lock` y `uv run pytest -q` (el test del tag falla si no coinciden).
+1. Suba la versión en `pyproject.toml` (`X.Y.Z`) y, en los seis notebooks, cambie `vX.Y.Z` en la URL del `.zip` de la línea `DEFAULT_PACKAGE_SPEC`. Ejecute `uv lock` y `uv run pytest -q` (el test del tag falla si no coinciden).
 2. Haga el commit y espere la aprobación del cambio.
 3. Suba el commit a `main` (`git push origin main`) y **espere el CI en verde**. Solo entonces cree el tag **en este clon de desarrollo, antes de desplegar**, y súbalo: `git tag vX.Y.Z` y luego `git push origin vX.Y.Z`. Un tag sobre un commit sin CI verde publicaría una versión sin validar.
 4. El push del tag dispara `.github/workflows/release-check.yml`: instala la spec por defecto del notebook `00` en un entorno limpio, sin este repositorio, y ejecuta los notebooks `00` a `05`, en orden, contra un MLflow de CI. También se puede lanzar a mano (*Run workflow*). No entregue los notebooks a los estudiantes hasta que pase.

@@ -59,14 +59,17 @@ def project_version() -> str:
 
 def test_install_spec_is_pinned_and_identical_in_every_notebook():
     reference = spec_line("00_setup")
-    # A git URL pinned to a tag or a full commit, or an exact wheel/PyPI version: never a branch.
-    assert "@v" in reference or "==" in reference, reference
+    # A release-tag archive over plain https (no git needed), never a branch or a git URL.
+    assert re.search(
+        r"@ https://github\.com/[^/]+/invoiceops-ml/archive/refs/tags/v[^/\"']+\.zip", reference
+    )
+    assert "git+" not in reference, reference
     assert all(spec_line(name) == reference for name in NAMES)
 
 
 def test_install_spec_tag_is_v_plus_the_pyproject_version():
-    match = re.search(r"\.git@(v[^\"']+)[\"']", spec_line("00_setup"))
-    assert match, "the default spec must pin a git tag"
+    match = re.search(r"/archive/refs/tags/(v[^/\"']+)\.zip[\"']", spec_line("00_setup"))
+    assert match, "the default spec must pin a release-tag archive"
     assert match.group(1) == f"v{project_version()}"
 
 
