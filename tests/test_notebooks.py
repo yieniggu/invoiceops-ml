@@ -147,7 +147,7 @@ def test_deploy_notebook_says_the_server_allowlist_is_stricter_and_names_the_per
     text = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "markdown")
     assert "El servidor es más estricto" in text and "lista permitida explícita" in text
     assert "models:deploy" not in json.dumps(nb)
-    assert "Desplegar modelos" in text and "`deployModels`" in text
+    assert "Escribir y desplegar modelos" in text and "`deployModels`" in text
 
 
 def test_python_requirement_matches_what_colab_ships():

@@ -15,7 +15,7 @@ Paquete mínimo y notebooks del curso. Los estudiantes entrenan modelos en noteb
 | Variable | Quién la lee | Para qué |
 | --- | --- | --- |
 | `MLFLOW_TRACKING_URI` | `connect` | URL del servidor MLflow (`https://…`; `http://` solo para loopback con token). Obligatoria. |
-| `MLFLOW_TRACKING_TOKEN` | `connect` y el cliente MLflow | Token personal de InvoiceOps (`mlflow:write`). Obligatoria; nunca se imprime. |
+| `MLFLOW_TRACKING_TOKEN` | `connect` y el cliente MLflow | Token personal de InvoiceOps (`mlflow:write`, requiere «Escribir y desplegar modelos» en el grupo). Obligatoria; nunca se imprime. |
 | `INVOICEOPS_ML_ALLOW_LOCAL_STORE` | `connect` | Solo pruebas: `1` permite un almacén local (`sqlite:///…`) y exime del token. |
 | `INVOICEOPS_ML_SPEC` | notebooks (celda de instalación) | Reemplaza la fuente de instalación de `invoiceops-ml` (wheel, otro ref, checkout local). |
 | `INVOICEOPS_WORKDIR` | notebooks | Carpeta de trabajo (por defecto `invoiceops_work`; en Colab, `invoiceops_work` en Google Drive). |
@@ -33,7 +33,7 @@ El notebook `00` lo crea: cuando no hay variables ni *Secrets* y la sesión es i
 
 ## Para estudiantes
 
-1. Genere un token en InvoiceOps (permiso `mlflow:write`). En Colab defina `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` como *Secrets*; en local no hace falta: el notebook `00` pide la URL y el token una vez y los guarda (ver arriba). Las variables de entorno siguen funcionando y tienen prioridad.
+1. Genere un token en InvoiceOps (permiso `mlflow:write`, que requiere «Escribir y desplegar modelos» en el grupo). En Colab defina `MLFLOW_TRACKING_URI` y `MLFLOW_TRACKING_TOKEN` como *Secrets*; en local no hace falta: el notebook `00` pide la URL y el token una vez y los guarda (ver arriba). Las variables de entorno siguen funcionando y tienen prioridad.
 2. Abra `00_setup.ipynb` y ejecute los notebooks en orden. El primero instala el paquete fijado si no está disponible. Si lo instala dentro de un kernel ya en marcha (Colab), imprime un aviso: reinicie el entorno de ejecución y vuelva a ejecutar `00` desde la primera celda.
 3. Trabaje sobre una **copia** de los notebooks, nunca dentro de este repositorio: así Git no guarda sus salidas ni sus rutas (`mkdir -p ~/invoiceops-curso && cp -R notebooks ~/invoiceops-curso/notebooks`).
 
