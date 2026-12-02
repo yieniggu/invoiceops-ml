@@ -48,7 +48,7 @@ jobs:
           lines = [l for c in nb["cells"] if c["cell_type"] == "code"
                    for l in "".join(c["source"]).splitlines() if l.startswith("DEFAULT_PACKAGE_SPEC = ")]
           assert len(lines) == 1, lines
-          tag = re.search(r"\.git@(v[^\"']+)[\"']", lines[0]).group(1)
+          tag = re.search(r"tags/(v[^/\"']+)\.zip[\"']", lines[0]).group(1)
           assert tag == f"v{version}", f"notebook spec tag {tag} != v{version} (pyproject)"
           if os.environ["GITHUB_REF_TYPE"] == "tag":
               assert os.environ["GITHUB_REF_NAME"] == tag, f"pushed tag {os.environ['GITHUB_REF_NAME']} != {tag}"
