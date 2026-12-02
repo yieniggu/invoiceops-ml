@@ -37,6 +37,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import re
 import sys
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -283,9 +284,33 @@ def check_connection(settings: Settings | None = None) -> int:
     except Exception as error:  # noqa: BLE001 - re-raised with a friendlier message
         raise ConnectionConfigError(
             "No se pudo conectar con el servidor MLflow. Revise la URL, que el token no "
-            f"haya expirado ni sido revocado y su conexión a internet ({type(error).__name__})."
+            f"haya expirado ni sido revocado y su conexión a internet ({_describe_error(error, settings.token)})."
         ) from None
     return len(found)
+
+
+_ERROR_EXCERPT_MAX = 300
+_TOKEN_PATTERN = re.compile(r"iop_[A-Za-z0-9_-]+")
+
+
+def _describe_error(error: Exception, token: str | None) -> str:
+    """Return a bounded, token-free description of a connection error for the user."""
+    from mlflow.exceptions import MlflowException
+
+    if isinstance(error, MlflowException):
+        code = getattr(error, "error_code", None) or type(error).__name__
+        message = str(error.message)
+        # RestException already prefixes its message with the error code.
+        message = message.removeprefix(f"{code}:").strip()
+        detail = f"{code}: {message}"
+    else:
+        detail = f"{type(error).__name__}: {error}"
+    if token:
+        detail = detail.replace(token, "[REDACTED]")
+    detail = _TOKEN_PATTERN.sub("[REDACTED]", " ".join(detail.split()))
+    if len(detail) > _ERROR_EXCERPT_MAX:
+        detail = detail[: _ERROR_EXCERPT_MAX - 3] + "..."
+    return detail
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

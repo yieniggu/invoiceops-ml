@@ -66,6 +66,59 @@ def test_check_connection_failure_is_friendly(monkeypatch):
     assert "tok-secret" not in str(info.value)
 
 
+def _failing_search(monkeypatch, error):
+    import mlflow
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.test")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "tok-secret")
+
+    def boom(self, *args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(mlflow.MlflowClient, "search_experiments", boom)
+
+
+def test_check_connection_reports_server_error_code_and_message(monkeypatch):
+    from mlflow.exceptions import RestException
+
+    _failing_search(
+        monkeypatch,
+        RestException(
+            {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Workspace 'grp-1' not found"}
+        ),
+    )
+    with pytest.raises(ConnectionConfigError) as info:
+        connect.check_connection()
+    message = str(info.value)
+    assert "No se pudo conectar con el servidor MLflow" in message
+    assert "(RESOURCE_DOES_NOT_EXIST: Workspace 'grp-1' not found)" in message
+
+
+def test_check_connection_generic_error_includes_class_and_text(monkeypatch):
+    _failing_search(monkeypatch, ValueError("bad\nthing"))
+    with pytest.raises(ConnectionConfigError) as info:
+        connect.check_connection()
+    assert "(ValueError: bad thing)" in str(info.value)
+
+
+def test_check_connection_truncates_long_messages(monkeypatch):
+    _failing_search(monkeypatch, RuntimeError("x" * 5000))
+    with pytest.raises(ConnectionConfigError) as info:
+        connect.check_connection()
+    assert len(str(info.value)) < 700
+    assert "..." in str(info.value)
+
+
+def test_check_connection_redacts_token_value_and_iop_pattern(monkeypatch):
+    _failing_search(monkeypatch, RuntimeError("denied for tok-secret and iop_AbC123-xyz_9"))
+    with pytest.raises(ConnectionConfigError) as info:
+        connect.check_connection()
+    message = str(info.value)
+    assert "tok-secret" not in message
+    assert "iop_AbC123" not in message
+    assert "[REDACTED]" in message
+
+
 def test_token_over_plain_http_is_rejected_for_remote_hosts():
     with pytest.raises(ConnectionConfigError, match="https://") as info:
         load_settings(
