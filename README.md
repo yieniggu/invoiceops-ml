@@ -55,7 +55,7 @@ Las pruebas rápidas (por defecto) no ejecutan los notebooks. La ejecución de p
 uv run pytest -q -m notebooks
 ```
 
-`uv run pytest -q -m ""` ejecuta todo. La CI corre la suite rápida en Linux y macOS arm64 (el hash dorado del generador debe coincidir en ambos) y, en un job aparte, los notebooks `00…05` con `nbmake` contra un servidor MLflow real.
+`uv run pytest -q -m ""` ejecuta todo. La CI corre la suite rápida en Linux y macOS arm64 (el hash dorado del generador debe coincidir en ambos) y, en un job aparte, los notebooks `00…05` con `nbmake` contra un servidor MLflow real, y otro job que levanta JupyterLab con el grupo `teaching` y comprueba que sirve la página, un archivo estático y el favicon (`uv run --group teaching python scripts/smoke_jupyterlab.py`, también ejecutable en local).
 
 - **Notebooks sin salidas.** `nbstripout` borra salidas y contadores de ejecución. Instálelo como hook con `pre-commit install` (`.pre-commit-config.yaml`); la CI falla si algún notebook trae salidas (`nbstripout --verify`) y `tests/test_notebooks.py` lo comprueba. Para limpiar a mano: `uv run nbstripout notebooks/*.ipynb`.
 - **Instalación.** Cada notebook instala el paquete (si no está importable) desde `DEFAULT_PACKAGE_SPEC`, una línea marcada en la primera celda de código, fijada al archivo `.zip` del tag del repositorio público (`invoiceops-ml @ https://github.com/yieniggu/invoiceops-ml/archive/refs/tags/vX.Y.Z.zip`). `tests/test_notebooks.py` exige que las seis líneas sean idénticas y que el tag sea `v` + la versión de `pyproject.toml`. No requiere `git` en el entorno del estudiante.
