@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "invoiceops-ml"
-version = "0.2.8"
+version = "0.2.9"
 description = "InvoiceOps ML: feature contract, synthetic data and MLflow connection helpers"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"

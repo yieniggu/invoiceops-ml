@@ -228,7 +228,21 @@ def test_notebooks_run_end_to_end_against_a_local_mlflow_server(
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "ci-dummy-token")  # same code path as a real token
     monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")
     monkeypatch.delenv("INVOICEOPS_ML_ALLOW_LOCAL_STORE", raising=False)
+    # Someone deleted the course experiment (for example from the MLflow UI): notebook 04 must
+    # free the reserved name and start a clean experiment instead of failing or restoring runs.
+    import mlflow
+
+    client = mlflow.MlflowClient(tracking_uri=mlflow_server)
+    old = client.create_experiment("invoiceops-rejected")
+    stale_run = client.create_run(old).info.run_id
+    client.delete_experiment(old)
     execute_all(tmp_path)
+    renamed = client.get_experiment(old)
+    assert renamed.lifecycle_stage == "deleted"
+    assert renamed.name == f"invoiceops-rejected-borrado-{old}"
+    fresh = client.get_experiment_by_name("invoiceops-rejected")
+    assert fresh.lifecycle_stage == "active" and fresh.experiment_id != old
+    assert client.get_run(stale_run).info.lifecycle_stage == "deleted"
     shutil.rmtree(tmp_path, ignore_errors=True)
 
 
