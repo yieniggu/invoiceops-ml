@@ -39,7 +39,7 @@ El notebook `00` lo crea: cuando no hay variables ni *Secrets* y la sesión es i
 
 ### Colab y la versión de Python
 
-`invoiceops-ml` exige `>=3.12,<3.13` y es la versión que trae el entorno por defecto de Colab (runtime 2026.01: Python 3.12.12), así que no hace falta cambiar nada. Todas las dependencias fijadas en `uv.lock` publican ruedas para 3.12; no se ensanchó el rango porque no hay un Python distinto de 3.12 por defecto en Colab que lo justifique y no se pueden probar en CI versiones que Colab no usa. Si Colab cambiara su versión por defecto, el notebook `00` se detiene al inicio con un mensaje que lo explica; el arreglo es esperar un release con el rango ampliado y probado en la matriz de CI.
+`invoiceops-ml` admite `>=3.12,<3.14`. En diciembre de 2026 el entorno por defecto de Colab pasó a Python 3.13; el servidor (Model API) y el entorno local siguen en 3.12. Todas las dependencias fijadas en `uv.lock` publican ruedas para 3.12 y 3.13, y la matriz de CI corre la suite rápida en ambas. Un modelo `.skops` entrenado en 3.13 se carga igual en el servidor con 3.12: skops guarda el estado de los objetos de scikit-learn, no código de Python. Si Colab vuelve a cambiar de versión, el notebook `00` se detiene al inicio con un mensaje que lo explica; el arreglo es un release con el rango ampliado y probado en la matriz de CI.
 
 ## Para el instructor
 

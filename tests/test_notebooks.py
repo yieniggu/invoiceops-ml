@@ -117,7 +117,7 @@ def test_setup_notebook_checks_the_contract_version_and_python_and_prints_the_re
     assert 'EXPECTED_SCHEMA = "invoice-features-v2"' in code
     assert "FEATURE_SCHEMA_VERSION == EXPECTED_SCHEMA" in code
     assert "Reiniciar sesión" in code and "INSTALLED_NOW" in code
-    assert "sys.version_info[:2] != (3, 12)" in code
+    assert "sys.version_info[:2] not in ((3, 12), (3, 13))" in code
 
 
 def test_deploy_notebook_has_an_editable_version_defaulting_to_the_best_val_auc():
@@ -151,10 +151,11 @@ def test_deploy_notebook_says_the_server_allowlist_is_stricter_and_names_the_per
 
 
 def test_python_requirement_matches_what_colab_ships():
-    # Colab's default runtime is Python 3.12 (runtime 2026.01 = 3.12.12) and every pinned
-    # dependency of uv.lock has cp312 wheels, so the package stays on 3.12 (README, "Colab").
+    # Colab's default runtime moved to Python 3.13 (December 2026); the server and the local
+    # setup stay on 3.12. Every pinned dependency of uv.lock has cp312 and cp313 wheels and CI
+    # runs the suite on both (README, "Colab"). Notebook 00 accepts the same two versions.
     requires = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["requires-python"]
-    assert requires == ">=3.12,<3.13"
+    assert requires == ">=3.12,<3.14"
 
 
 # --------------------------------------------------------------------------------------------
