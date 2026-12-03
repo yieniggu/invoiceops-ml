@@ -542,3 +542,27 @@ def test_missing_credentials_message_never_shows_the_users_home(monkeypatch, iso
     assert "~/.invoiceops/mlflow.json" in str(error.value)
     assert str(isolated_home) not in str(error.value)
     assert "notebook 00" in str(error.value)
+
+
+def test_missing_credentials_in_colab_point_to_this_notebooks_secrets(monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    monkeypatch.setitem(sys.modules, "google.colab", types.ModuleType("google.colab"))
+    with pytest.raises(connect.ConnectionConfigError) as error:
+        connect.load_settings()
+    message = str(error.value)
+    assert "Secrets" in message and "ESTE" in message and "MLFLOW_TRACKING_TOKEN" in message
+    assert "notebook 00 no basta" in message
+
+
+def test_colab_does_not_promise_the_credentials_reach_other_notebooks(monkeypatch, capsys):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    monkeypatch.setitem(sys.modules, "google.colab", types.ModuleType("google.colab"))
+    monkeypatch.setattr(connect, "check_connection", lambda settings: 0)
+    connect.ensure_credentials(
+        ask=_answers("https://mlflow.example.test"), ask_secret=_answers("tok"), interactive=True
+    )
+    out = capsys.readouterr().out
+    assert "para este notebook" in out
+    assert "siguientes notebooks" not in out

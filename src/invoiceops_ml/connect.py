@@ -214,7 +214,11 @@ def ensure_credentials(
             failure = error
             continue
         save_credentials(settings.tracking_uri, settings.token or "")
-        print("Credenciales verificadas y guardadas para los siguientes notebooks.")
+        if "google.colab" in sys.modules:
+            # Each Colab notebook runs on its own machine: the saved file does not reach the others.
+            print("Credenciales verificadas para este notebook.")
+        else:
+            print("Credenciales verificadas y guardadas para los siguientes notebooks.")
         return settings
     raise failure
 
@@ -236,6 +240,13 @@ def load_settings(
     token = (env.get(TOKEN_VAR) or "").strip() or None
     allow_local = env.get(LOCAL_STORE_FLAG) == "1"
 
+    if not uri and "google.colab" in sys.modules:
+        raise ConnectionConfigError(
+            "No hay credenciales de MLflow en este notebook. En Colab cada notebook corre en su "
+            "propia máquina y lee la URL y el token desde los Secrets: abra el panel Secrets (ícono "
+            f"de llave), compruebe que existen {URI_VAR} y {TOKEN_VAR} y active el acceso de ESTE "
+            "notebook a los dos. Volver a ejecutar el notebook 00 no basta."
+        )
     if not uri:
         raise ConnectionConfigError(
             f"No hay credenciales de MLflow: falta {URI_VAR} y no hay credenciales guardadas "
