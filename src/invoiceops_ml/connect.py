@@ -238,9 +238,11 @@ def load_settings(
 
     if not uri:
         raise ConnectionConfigError(
-            f"Falta la variable de entorno {URI_VAR}. Defínala con la URL del servidor "
-            "MLflow que le indicó la aplicación InvoiceOps (en Colab, como Secret del mismo "
-            "nombre con acceso al notebook activado)."
+            f"No hay credenciales de MLflow: falta {URI_VAR} y no hay credenciales guardadas "
+            "en ~/.invoiceops/mlflow.json. Ejecute el notebook 00 completo: le pedirá la URL "
+            "y el token y los guardará para los demás notebooks. Si el notebook 00 no los pide, "
+            "reinicie su kernel y vuelva a ejecutarlo. En Colab, defina la URL como Secret "
+            f"{URI_VAR} con acceso al notebook activado."
         )
     settings = Settings(tracking_uri=uri, token=token)
     if settings.is_local_store:
@@ -266,11 +268,27 @@ def load_settings(
     return settings
 
 
+# The InvoiceOps gateway blocks presigned and multipart artifact URLs (they would bypass the
+# per-group workspace check). MLflow >= 3.16 tries presigned downloads whenever /server-info says
+# the artifact store supports them, and does not fall back on 403, so force the proxied path.
+_PROXIED_TRANSFER_VARS = (
+    "MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD",
+    "MLFLOW_ENABLE_PROXY_MULTIPART_UPLOAD",
+)
+
+
 def configure(settings: Settings | None = None) -> Settings:
-    """Point the MLflow client at the validated tracking URI and return the settings."""
+    """Point the MLflow client at the validated tracking URI and return the settings.
+
+    Also sets ``MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD`` and ``..._UPLOAD`` to ``false`` in
+    ``os.environ`` (process-wide, only when not already set) so artifacts always travel through
+    the tracking server: the InvoiceOps gateway rejects presigned and multipart artifact URLs.
+    """
     import mlflow
 
     settings = settings or load_settings()
+    for name in _PROXIED_TRANSFER_VARS:
+        os.environ.setdefault(name, "false")
     mlflow.set_tracking_uri(settings.tracking_uri)
     return settings
 
@@ -321,6 +339,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# The site's edge (Cloudflare) rejects urllib's default "Python-urllib/x.y" signature with
+# 403 error 1010, so identify the client explicitly.
+_USER_AGENT = "invoiceops-ml"
+
+
 def _tls_context() -> ssl.SSLContext:
     """TLS context that trusts certifi's CA bundle, the same one MLflow's HTTP client uses.
 
@@ -354,7 +377,7 @@ def assigned_workspace(settings: Settings | None = None, *, timeout: float = 10.
         return None
     request = urllib.request.Request(
         settings.tracking_uri.rstrip("/") + "/api/3.0/mlflow/workspaces",
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
     )
     if settings.token:
         request.add_header("Authorization", f"Bearer {settings.token}")

@@ -211,9 +211,11 @@ def test_without_colab_nothing_changes(monkeypatch):
 # -- assigned workspace ------------------------------------------------------------------------
 class _Gateway(http.server.BaseHTTPRequestHandler):
     seen_auth: ClassVar[list[str]] = []
+    seen_agent: ClassVar[list[str]] = []
 
     def do_GET(self):
         _Gateway.seen_auth.append(self.headers.get("Authorization", ""))
+        _Gateway.seen_agent.append(self.headers.get("User-Agent", ""))
         if self.path != "/api/3.0/mlflow/workspaces":
             self.send_response(404)
             self.end_headers()
@@ -241,6 +243,11 @@ def test_assigned_workspace_is_read_from_the_gateway_with_the_bearer_token(gatew
     settings = connect.Settings(tracking_uri=gateway_url, token="tok-123")
     assert connect.assigned_workspace(settings) == "org-abc"
     assert _Gateway.seen_auth[-1] == "Bearer tok-123"
+
+
+def test_assigned_workspace_does_not_send_the_urllib_signature_blocked_by_the_edge(gateway_url):
+    connect.assigned_workspace(connect.Settings(tracking_uri=gateway_url, token="tok-123"))
+    assert not _Gateway.seen_agent[-1].startswith("Python-urllib")
 
 
 def test_assigned_workspace_is_none_when_the_server_does_not_say(gateway_url):
@@ -506,3 +513,32 @@ def test_assigned_workspace_trusts_certifi_even_without_system_certificates(monk
     ]
     assert len(https) == 1
     assert https[0]._context.cert_store_stats()["x509_ca"] > 0
+
+
+def test_configure_forces_proxied_artifact_transfers_the_gateway_allows(monkeypatch):
+    from mlflow.store.artifact.mlflow_artifacts_repo import MlflowArtifactsRepository
+
+    for name in connect._PROXIED_TRANSFER_VARS:
+        monkeypatch.setenv(name, "unset-by-test")  # records the original state for undo
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.test")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "tok")
+    connect.configure()
+    repo = MlflowArtifactsRepository("mlflow-artifacts://mlflow.example.test/workspaces/w/1")
+
+    def no_probe():
+        raise AssertionError("must not ask /server-info for presigned support")
+
+    monkeypatch.setattr(repo, "_fetch_server_capabilities", no_probe)
+    assert repo._is_multipart_download_enabled() is False
+    assert repo._is_multipart_upload_enabled() is False
+
+
+def test_missing_credentials_message_never_shows_the_users_home(monkeypatch, isolated_home):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    with pytest.raises(connect.ConnectionConfigError) as error:
+        connect.load_settings()
+    assert "~/.invoiceops/mlflow.json" in str(error.value)
+    assert str(isolated_home) not in str(error.value)
+    assert "notebook 00" in str(error.value)
