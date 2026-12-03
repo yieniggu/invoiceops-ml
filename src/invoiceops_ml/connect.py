@@ -38,6 +38,7 @@ import getpass
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -320,7 +321,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+def _tls_context() -> ssl.SSLContext:
+    """TLS context that trusts certifi's CA bundle, the same one MLflow's HTTP client uses.
+
+    Some Python installs ship without system CA certificates (python.org builds on macOS until
+    "Install Certificates.command" is run), so urllib alone fails verification there while MLflow
+    works. Falls back to the system defaults when certifi is unavailable.
+    """
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    _NoRedirect, urllib.request.HTTPSHandler(context=_tls_context())
+)
 
 
 def assigned_workspace(settings: Settings | None = None, *, timeout: float = 10.0) -> str | None:

@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 import types
+import urllib.request
 from typing import ClassVar
 
 import pytest
@@ -492,3 +493,16 @@ def test_prompt_rejects_plain_http_to_a_remote_host_before_contacting_it(clean_e
             interactive=True,
             attempts=1,
         )
+
+
+def test_assigned_workspace_trusts_certifi_even_without_system_certificates(monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/cert.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/nonexistent/certs")
+    assert connect._tls_context().cert_store_stats()["x509_ca"] > 0
+    https = [
+        h
+        for h in connect._NO_REDIRECT_OPENER.handlers
+        if isinstance(h, urllib.request.HTTPSHandler)
+    ]
+    assert len(https) == 1
+    assert https[0]._context.cert_store_stats()["x509_ca"] > 0
